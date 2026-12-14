@@ -3,7 +3,9 @@ import logging
 import struct
 import threading
 from ctypes.wintypes import DWORD
+from unittest.mock import MagicMock, patch
 
+from SimConnect import SimConnect
 from SimConnect.Enum import (
     SIMCONNECT_RECV_ASSIGNED_OBJECT_ID,
     SIMCONNECT_RECV_FACILITIES_LIST,
@@ -11,6 +13,9 @@ from SimConnect.Enum import (
 )
 
 from simconnect_mcp.dispatch import (
+    DISPATCH_ERROR_BACKOFF_INITIAL,
+    DISPATCH_ERROR_BACKOFF_MAX,
+    DISPATCH_POLL_INTERVAL,
     STRING256_SIZE,
     PendingRequest,
     RecvException,
@@ -687,3 +692,157 @@ def test_suppress_mobiflight_cross_talk_warning_does_not_stack_duplicates():
         isinstance(f, _MobiFlightCrossTalkFilter) for f in root_logger.filters
     )
     assert after == before
+
+
+# --- The dispatch loop (_run) -------------------------------------------------
+
+# What CallDispatch raises once the sim is gone (the WinError reported in
+# odwdinc/Python-SimConnect#91, raised by ctypes from a failing HRESULT).
+_DISPATCH_OSERROR = OSError("[WinError -1073741648] Windows Error 0xc00000b0")
+
+
+def _loop_dispatcher(call_dispatch_effects) -> SimConnectDispatcher:
+    """A bare dispatcher whose dll.CallDispatch follows `call_dispatch_effects`
+    (each item an exception instance to raise, or None for a successful call).
+    """
+    dispatcher = _bare_dispatcher()
+    dispatcher.quit = 0
+    dispatcher.hSimConnect = object()
+    dispatcher.my_dispatch_proc_rd = object()
+    dispatcher.dll = MagicMock()
+    dispatcher.dll.CallDispatch.side_effect = list(call_dispatch_effects)
+    return dispatcher
+
+
+def _run_until_sleeps(dispatcher: SimConnectDispatcher, n_sleeps: int) -> list[float]:
+    """Run dispatcher._run() on this thread with time.sleep replaced by a
+    recorder, setting `quit` -- exactly as exit() does -- after `n_sleeps`
+    sleeps. Returns the recorded sleep durations.
+    """
+    sleeps: list[float] = []
+
+    def record(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) >= n_sleeps:
+            dispatcher.quit = 1
+
+    with patch("simconnect_mcp.dispatch.time") as fake_time:
+        fake_time.sleep.side_effect = record
+        dispatcher._run()
+    return sleeps
+
+
+def _dispatch_warnings(caplog) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "simconnect_mcp.dispatch" and r.levelno == logging.WARNING
+    ]
+
+
+def test_run_backs_off_instead_of_spinning_when_dispatch_keeps_failing(caplog):
+    """A dead connection must cost one wake-up a second at most, never a
+    busy loop: the delay doubles from the initial backoff up to the ceiling
+    and stays there.
+    """
+    dispatcher = _loop_dispatcher([_DISPATCH_OSERROR] * 8)
+
+    with caplog.at_level(logging.WARNING, logger="simconnect_mcp.dispatch"):
+        sleeps = _run_until_sleeps(dispatcher, 8)
+
+    expected = []
+    delay = DISPATCH_ERROR_BACKOFF_INITIAL
+    for _ in range(8):
+        expected.append(delay)
+        delay = min(delay * 2, DISPATCH_ERROR_BACKOFF_MAX)
+    assert sleeps == expected
+    assert sleeps[-1] == DISPATCH_ERROR_BACKOFF_MAX
+    assert dispatcher.dll.CallDispatch.call_count == 8
+
+
+def test_run_never_writes_to_stdout_and_logs_a_failure_streak_once(capsys, caplog):
+    """The regression this override exists for: on a stdio MCP server,
+    stdout is the JSON-RPC stream. The library's loop print()ed one line per
+    failed attempt; here a whole streak of failures is one log record, and
+    stdout stays empty.
+    """
+    dispatcher = _loop_dispatcher([_DISPATCH_OSERROR] * 20)
+
+    with caplog.at_level(logging.WARNING, logger="simconnect_mcp.dispatch"):
+        _run_until_sleeps(dispatcher, 20)
+
+    assert capsys.readouterr().out == ""
+    warnings = _dispatch_warnings(caplog)
+    assert len(warnings) == 1
+    assert "dispatch failed" in warnings[0]
+    assert "0xc00000b0" in warnings[0]
+
+
+def test_run_recovers_and_resets_the_backoff_after_a_transient_error(capsys, caplog):
+    """An error can be transient, so the loop must keep dispatching, return
+    to its normal cadence once a call succeeds, and start the next streak
+    from the initial backoff again rather than where the last one stopped.
+    """
+    dispatcher = _loop_dispatcher(
+        [_DISPATCH_OSERROR, _DISPATCH_OSERROR, None, _DISPATCH_OSERROR, None]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="simconnect_mcp.dispatch"):
+        sleeps = _run_until_sleeps(dispatcher, 5)
+
+    assert sleeps == [
+        DISPATCH_ERROR_BACKOFF_INITIAL,
+        DISPATCH_ERROR_BACKOFF_INITIAL * 2,
+        DISPATCH_POLL_INTERVAL,
+        DISPATCH_ERROR_BACKOFF_INITIAL,
+        DISPATCH_POLL_INTERVAL,
+    ]
+    warnings = _dispatch_warnings(caplog)
+    assert len(warnings) == 4
+    assert "recovered after 2 failed attempts" in warnings[1]
+    assert "recovered after 1 failed attempts" in warnings[3]
+    assert capsys.readouterr().out == ""
+
+
+def test_run_does_not_dispatch_once_quit_is_set():
+    """exit() sets quit and joins this thread; the loop must not make another
+    DLL call after that.
+    """
+    dispatcher = _loop_dispatcher([])
+    dispatcher.quit = 1
+
+    dispatcher._run()
+
+    dispatcher.dll.CallDispatch.assert_not_called()
+
+
+def test_library_run_still_prints_on_every_failed_dispatch(capsys):
+    """Pins the upstream behaviour the override above replaces
+    (odwdinc/Python-SimConnect#105): SimConnect._run print()s each OSError to
+    stdout and never sleeps on that path. If this starts failing, the
+    installed SimConnect package changed its loop -- re-check whether
+    SimConnectDispatcher._run is still needed rather than deleting this test.
+    """
+    dispatcher = _bare_dispatcher()
+    dispatcher.quit = 0
+    dispatcher.hSimConnect = object()
+    dispatcher.my_dispatch_proc_rd = object()
+    dispatcher.dll = MagicMock()
+    calls = 0
+
+    def failing_dispatch(*_args):
+        nonlocal calls
+        calls += 1
+        if calls >= 5:
+            dispatcher.quit = 1
+        raise _DISPATCH_OSERROR
+
+    dispatcher.dll.CallDispatch.side_effect = failing_dispatch
+
+    with patch("time.sleep") as library_sleep:
+        SimConnect._run(dispatcher)
+
+    printed = capsys.readouterr().out.splitlines()
+    assert len(printed) == 5
+    assert all(line.startswith("OS error:") for line in printed)
+    library_sleep.assert_not_called()
