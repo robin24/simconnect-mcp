@@ -8,9 +8,15 @@ JSON-RPC stream:
   * handle_state_event  -- bare print() on every SYSTEM_STATE message
   * the *_LIST branch   -- facilitie.dump() and parent.dump(), both print()
 
+The loop itself is a third: SimConnect._run print()s "OS error: ..." for
+every OSError from CallDispatch, and skips its own sleep when it does, so a
+lost connection becomes a tight loop writing to stdout as fast as the thread
+can spin (upstream odwdinc/Python-SimConnect#105).
+
 SimConnectDispatcher takes over the loop so those branches are unreachable,
-and so SimVar reads and SimConnect exceptions can be correlated back to the
-call that caused them.
+replaces _run so a failing CallDispatch backs off and logs instead, and lets
+SimVar reads and SimConnect exceptions be correlated back to the call that
+caused them.
 
 Exception correlation matches the exception's send ID against the value
 returned by GetLastSentPacketID at send time.
@@ -33,6 +39,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import threading
+import time
 from collections.abc import Callable
 from ctypes.wintypes import DWORD
 from dataclasses import dataclass, field
@@ -56,6 +63,16 @@ log = logging.getLogger(__name__)
 # SimVarAccessor.definition_id (see simvar_access.STRING_SIZE, which this
 # must match) -- so 256 is the declared field width, not a guess.
 STRING256_SIZE = 256
+
+# Dispatch loop timing (SimConnectDispatcher._run). The poll interval is the
+# library's own cadence after a successful CallDispatch. The backoff applies
+# only while CallDispatch keeps raising: it starts short, so a brief hiccup
+# costs little latency, and doubles up to a one-second ceiling, so a dead
+# connection costs one wake-up a second instead of a busy loop. The ceiling
+# also bounds how long exit()'s join of this thread can wait.
+DISPATCH_POLL_INTERVAL = 0.002
+DISPATCH_ERROR_BACKOFF_INITIAL = 0.05
+DISPATCH_ERROR_BACKOFF_MAX = 1.0
 
 
 class RecvException(SIMCONNECT_RECV):
@@ -319,6 +336,50 @@ class SimConnectDispatcher(SimConnectMobiFlight):
             super().__init__(auto_connect, library_path)
         else:
             super().__init__(auto_connect)
+
+    def _run(self) -> None:
+        """The dispatch thread's loop, replacing SimConnect._run.
+
+        The library's version catches OSError from CallDispatch, print()s it
+        to stdout and retries immediately -- its sleep sits after the call
+        inside the try, so a failing call skips it. If CallDispatch starts
+        failing and no QUIT message has set `quit` (for example, the sim
+        crashed or was killed), every call fails, and the loop writes
+        "OS error: ..." to stdout as fast as it can spin, straight into the
+        JSON-RPC stream.
+        Observed in a real session: an MCP client logging each of those lines
+        as a non-JSON stdout warning filled ~60 GB of disk in about 40
+        minutes. Upstream: odwdinc/Python-SimConnect#105, open since 2021.
+
+        This keeps the loop's contract (dispatch until `quit` is set, which
+        exit() and the QUIT message both do) but never print()s, and backs
+        off exponentially while the call keeps failing. It does not give up
+        on its own: an error can be transient, and deciding the connection
+        is gone is the caller's job (msfs_disconnect / msfs_connect). One
+        warning goes to the log when failures start and one when they stop,
+        instead of a line per attempt.
+        """
+        failures = 0
+        backoff = DISPATCH_ERROR_BACKOFF_INITIAL
+        while self.quit == 0:
+            try:
+                self.dll.CallDispatch(self.hSimConnect, self.my_dispatch_proc_rd, None)
+            except OSError as err:
+                failures += 1
+                if failures == 1:
+                    log.warning(
+                        "SimConnect dispatch failed (%s); retrying with backoff "
+                        "until it recovers or the connection is closed",
+                        err,
+                    )
+                time.sleep(backoff)
+                backoff = min(backoff * 2, DISPATCH_ERROR_BACKOFF_MAX)
+                continue
+            if failures:
+                log.warning("SimConnect dispatch recovered after %d failed attempts", failures)
+                failures = 0
+                backoff = DISPATCH_ERROR_BACKOFF_INITIAL
+            time.sleep(DISPATCH_POLL_INTERVAL)
 
     def my_dispatch_proc(self, pData, cbData, pContext):  # noqa: N802 (library name)
         dwID = pData.contents.dwID
